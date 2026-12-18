@@ -1,15 +1,14 @@
 {
-	"name": "RbxShader",
+	"name": "RbxShader-demoplace",
 	"tree": {
 		"$className": "DataModel",
-
-		"ReplicatedStorage": {
-			"RbxShader": { "$path": "src" },
-			"Shaders": { "$path": "shaders" }
-		},
 		
 		"ReplicatedFirst": {
-			"RbxShader/host-example": { "$path": "demo" }
+			"RbxShader/host-example": {
+				"$path": "demo",
+				"RbxShader": { "$path": "src" },
+				"shaders": { "$path": "shaders" }
+			}
 		}
 	}
 }

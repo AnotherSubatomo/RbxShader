@@ -1,344 +1,270 @@
+-- RbxShader - An ergonomic, robust, and performant fragment shader engine.
+-- Learn more about the engine via: https://github.com/AnotherSubatomo/RbxShader
 
---[[
-	RbxShader
-	An ergonomic, robust, and performant fragment shader engine.
+-- Version: 4.0.0-rc.1
+-- MIT Licensed | @AnotherSubatomo (GitHub)
 
-	Learn more about the engine via:
-	https://github.com/AnotherSubatomo/RbxShader
-
-	Version: 3.0.0-rc.1
-	SPDX-License-Identifier: MIT
-	Author: @AnotherSubatomo (GitHub)
-]]
+-- * This API is not thread-safe.
 
 --!strict
 --!optimize 2
 --!native
 
-const Resampler = Enum.ResamplerMode
-const Vector2 = Vector2.new
+const MUTEX_TAG = "MutexRoot"
+const MUTEX_ROOT = script:GetAttribute(MUTEX_TAG) :: string?
+
+if MUTEX_ROOT then
+	const MUTEX_INFO = "RbxShader is not thread-safe and is already mutexed at "
+	const MUTEX_ERROR = MUTEX_INFO .. MUTEX_ROOT
+	error(MUTEX_ERROR, 2)
+else
+	const INIT_MUTEX_ROOT = tostring(debug.info(1, "sl"))
+	script:SetAttribute(MUTEX_TAG, INIT_MUTEX_ROOT)
+end
+
 const New = Instance.new
+const Clone = Instance.fromExisting
+const Vector2 = Vector2.new
 
-const Asset = game:GetService 'AssetService'
-const Players = game:GetService 'Players'
-const Client = Players.LocalPlayer
+const types = require "@self/common"
+type SharedMouse = types.SharedMouse
+type RenderConfiguration = types.RenderConfiguration
+export type ShaderContext = types.ShaderContext
 
-const InputBackend = require(script:WaitForChild 'lib' .Input.backend)
-const Registry = require(script:WaitForChild 'sys' .Registry)
+const Client = (game:GetService "Players").LocalPlayer
+const Asset = game:GetService "AssetService"
+const Message = require "@self/core/Message"
+const Registry = require "@self/core/Registry"
 
-const Types = require(script.common)
-type SharedMouse = Types.SharedMouse
-type Workers = {Actor}
+const TEMPLATE_WORKER = script.acted.worker
 
-export type EngineConfiguration = Types.EngineConfiguration
-export type Shader = Types.Shader
-export type ShaderContext = {
-	read ID: string,
-	read Configs: EngineConfiguration,
-	read Workers: Workers,
-	read Industry: Folder,
-	read Patches: {EditableImage},
-	read Resolution: Vector2
+const DEFAULT = {
+	InterlaceStep = Vector2(2, 2),
+	OriginOffset = Vector2(0, 0), --> by OpenGL convention
+	CountDirection = Vector2(1, -1), --> by OpenGL convention
 }
 
-const VERSION = vector.create(3, 0, 0)
-
-const EMPTY_TABLE = {}
-const WORKER_TEMPLATE = script.Worker
-const MIN_RESOLUTION = Vector2(32, 32)
-const MAX_RESOLUTION = Vector2(1025, 1025)
-
-const DEFAULT_CONFIGURATIONS: EngineConfiguration = {
-	InterlaceFactor = 2,
-	ScreenDivision = Vector2(4, 4),
-	InitialColor = vector.one,
-	InitialAlpha = 1,
-	OriginOffset = Vector2(0, 1), --> by OpenGL convention
-	CountDirection = Vector2(1, -1) --> by OpenGL convention
+const ERROR = {
+	ViewWidthNotPositiveInteger = "Given `view_width` is expected to be a positive integer.",
+	ViewHeightNotPositiveInteger = "Given `view_height` is expected to be a positive integer.",
+	ViewWidthExceedsMaxWidth = "Given `view_width` is expected to be a less than or equal to the initialized max width.",
+	ViewHeightExceedsMaxHeight = "Given `view_height` is expected to be a less than or equal to the initialized max height.",
+	XCountDirectionIsZero = "Given `count_direction.X` is expected to be a non-zero integer.",
+	YCountDirectionIsZero = "Given `count_direction.Y` is expected to be a non-zero integer.",
+	XStepsNotPositiveInteger = "Given `x_steps` is expected to be a positive integer.",
+	YStepsNotPositiveInteger = "Given `y_steps` is expected to be a positive integer.",
 }
 
-const ERR_INVALID_SHADER = 'Invalid shader module given.'
-const ERR_FRAG_OP_MISS_FMT = 'There is a required but undefined fragment operator within the program, called: '
-const ERR_FRAG_OP_MAIN_MISS = ERR_FRAG_OP_MISS_FMT .. 'mainImage'
-const ERR_PATCH_SIZE_TOO_BIG = 'Resolution is too big; the size of its patches were greater than the EditableImage dimension limit (1024 x 1024).'
+const ACTORS = table.create<<Actor>>(8)
+const CONTEXT_CONFIG_REGISTRY = table.create<<RenderConfiguration>>(4)
+const CONTEXT_IDS_FREE = table.create<<number>>(4)
 
--- Returns a stable engine configuration built from two possibly conflicting configurations.
-const function ReconcileConfiguration(GivenConfig: LooseEngineConfiguration?, BuiltConfig: LooseEngineConfiguration?): (EngineConfiguration)
-	local Config = table.clone(DEFAULT_CONFIGURATIONS)
-	local SaneGivenConfig = GivenConfig or EMPTY_TABLE :: EngineConfiguration
-	local SaneBuiltConfig = BuiltConfig or EMPTY_TABLE :: EngineConfiguration
-	
-	for Field, Default in Config do
-		Config[Field] = SaneGivenConfig[Field] or SaneBuiltConfig[Field] or Default
-	end
-
-	local CountDirection_X = Config.CountDirection.X
-	local CountDirection_Y = Config.CountDirection.Y
-
-	if CountDirection_X == 0 then
-		warn 'Config.CountDirection.X is 0, which results to undefined behavior; defaulting to -1.'
-		CountDirection_X = -1
-	end
-
-	if CountDirection_Y == 0 then
-		warn 'Config.CountDirection.Y is 0, which results to undefined behavior; defaulting to -1.'
-		CountDirection_Y = -1
-	end
-
-	Config.CountDirection = Vector2(CountDirection_X, CountDirection_Y)
-	return Config :: EngineConfiguration
+const function is_not_positive_integer(n: number): (boolean)
+	return n < 1 or n // 1 ~= n
 end
 
--- Requires the given shader module while ensuring that its content is formatted validly.
-const function SafelyUnpackShaderModule(File: ModuleScript): (Shader)
-	assert( typeof(File) == 'Instance' , ERR_INVALID_SHADER )
-	assert( File:IsA('ModuleScript') , ERR_INVALID_SHADER )
-	const Shader = require(File) :: any
-	assert( typeof(Shader) == 'table' , ERR_INVALID_SHADER )
-	assert( typeof(Shader.mainImage) == 'function' , ERR_FRAG_OP_MAIN_MISS )
-	return Shader :: Shader
+-- Asserts that the shader is structured properly for consumption.
+const function AssertShaderModuleCorrectness(program: ModuleScript): ()
+	if typeof(program) ~= "Instance" then error("Given `program` is not an Instance.", 3) end
+	if not program:IsA "ModuleScript" then error("Given `program` is not a ModuleScript.", 3) end
+
+	const shader = require(program) :: types.Shader
+	if typeof(shader) ~= "table" then error("Given `program` does not return a table value upon requiring.", 3) end
+	if typeof(shader.main) ~= "function" then error("Given `program.main` was expected to be a function value.", 3) end
+
+	const configs = shader.CONFIGURATION
+	const channels = shader.CHANNELS
+	if configs and typeof(configs) ~= "table" then error("Given `program.CONFIGURATION` was expected to be a table value.", 3) end
+	if channels and typeof(channels) ~= "table" then error("Given `program.CHANNELS` was expected to be a table value.", 3) end
+
+	const shader_init = shader.init
+	const shader_frame = shader.frame
+	if shader_init and typeof(shader_init) ~= "function" then error("Given `program.init` was expected to be a function value.", 3) end
+	if shader_frame and typeof(shader_frame) ~= "function" then error("Given `program.frame` was expected to be a function value.", 3) end
 end
 
--- Generates actors: instances which enable code to run on multiple threads simultaneously.
-const function GenerateWorkers(Amount: number): (Workers)
-	const Workers = table.create(Amount) :: Workers
-
-	for Order = 1, Amount do
-		const Actor = New 'Actor'
-		const Worker = Instance.fromExisting(WORKER_TEMPLATE)
-		Worker.Name = 'Worker@' .. Order
-		Worker.Parent = Actor
-		Workers[Order] = Actor
-	end
-
-	return Workers
-end
-
--- Sends the same message throughout the given list of actors.
-const function MessageEachWorker(Workers: Workers, Topic: string, ...: any): ()
-	for _, Actor in Workers do Actor:SendMessage(Topic, ...) end
-end
-
--- Distributes the shader program's context to all workers.
-const function InitializeWorkers(
-	Workers: Workers, Patches: {EditableImage}, ShaderID: string, ShaderModule: ModuleScript,
-	Configs: EngineConfiguration, Resolution: Vector2, Division_Y: number
-): ()
-	for Index, Actor in Workers do
-		-- Fetch their respectively assigned patches
-		local Patch = Patches[Index]
-		local X = ((Index - 1) // Division_Y) + 1
-		local Y = ((Index - 1) % Division_Y) + 1
-		Actor:SendMessage('Init', ShaderID, ShaderModule, Resolution, Patch, X, Y)
-		Actor:SendMessage('Set', Configs)
+const function AllocateActors(threads: number): ()
+	for order = 1, threads do
+		const actor = New "Actor"
+		const worker = Clone(TEMPLATE_WORKER)
+		worker.Name = "Worker@" .. order
+		worker.Parent = actor
+		ACTORS[order] = actor
 	end
 end
 
--- Creates and initializes the runtime context and
--- environment for the given shader to run on.
-const function NEW(
-	ShaderModule: ModuleScript,
-	Host: Script,
-	Resolution: Vector2,
-	GivenConfiguration: LooseEngineConfiguration?
-): (ShaderContext)
-	assert( typeof(Resolution) == 'Vector2' , 'Resolution was unspecified.' )
-	assert( Resolution:Min(MIN_RESOLUTION) == MIN_RESOLUTION , 'Resolution is too small; minimum resolution is 32 by 32.' )
-
-	-- Temporarily unpack the module here
-	local Shader = SafelyUnpackShaderModule(ShaderModule)
-	
-	local Configs = ReconcileConfiguration(GivenConfiguration, Shader.CONFIGURATION)
-	local ShaderID = string.sub(tostring(Configs), 8)
-
-	-- Initialize the allocated input channels
-	local ChannelAllocations: {any} = type(Shader.CHANNELS) == 'table' and Shader.CHANNELS or EMPTY_TABLE
-	local Channels = SharedTable.new(table.create(#ChannelAllocations, 0))
-	
-	for Order, Allocation in ChannelAllocations do
-		if typeof(Allocation) == 'string' then
-			local FragOpName = Allocation
-			assert( typeof(Shader[FragOpName]) == 'function' , ERR_FRAG_OP_MISS_FMT .. FragOpName )
-		end
-		SharedTable.update(Channels, Order, function()
-			return InputBackend.AllocateChannel(Allocation, Resolution)
-		end)
+const function ConstructIndustry(): ()
+	const INDUSTRY = New "Folder"
+	INDUSTRY.Name = "RbxShaderEngine"
+	const MESSAGE_API = script.core.Message
+	MESSAGE_API.Parent = INDUSTRY
+	const REGISTER_API = script.core.Registry
+	REGISTER_API.Parent = INDUSTRY
+	for _, actor in ACTORS do
+		actor.Parent = INDUSTRY
 	end
+end
 
-	-- Representation of the mouse position that is shared across parallel scripts.
-	local SharedMouse = SharedTable.new { x = 0, y = 0, z = 0 } :: SharedMouse
-	Registry.setMouse(ShaderID, SharedMouse)
-	Registry.setChannels(ShaderID, Channels :: any)
-	
-	-- Calculate the dimensions of each subdivisions
-	-- These subdivisions are called a 'subcanvas' or 'patch' of a canvas
-	local ScreenDivision = Configs.ScreenDivision:Floor()
-	local WorkerAmount = ScreenDivision.X * ScreenDivision.Y
-	assert ( WorkerAmount % 2 == 0 , 'The product of the components of `ScreenDivision` must be an even number for maximum performance.' )
-	
-	local MeanPatchSize = (Resolution / ScreenDivision):Floor()
-	local ExcessSize = Resolution - MeanPatchSize * ScreenDivision
-
-	assert( MeanPatchSize:Max(MAX_RESOLUTION) == MAX_RESOLUTION , ERR_PATCH_SIZE_TOO_BIG )
-	assert( (MeanPatchSize + ExcessSize):Max(MAX_RESOLUTION) == MAX_RESOLUTION , ERR_PATCH_SIZE_TOO_BIG )
-	
-	-- Set-up parallelized shader daemons that work on a designated patch
-	local Workers = GenerateWorkers(WorkerAmount)
-	local Industry = New 'Folder'
-	Industry.Name = 'SHADER@' .. ShaderID
-	Industry.Parent = Host
-	-- * Set parents at last priority, otherwise it won't work
-	for _, Actor in Workers do
-		Actor.Parent = Industry
+const function WakeUpWorkers(): ()
+	for _, actor in ACTORS do
+		const worker = actor:FindFirstChildOfClass "LocalScript" :: LocalScript
+		worker.Enabled = true
 	end
-	
-	-- Create the patches
-	local Patches = table.create(WorkerAmount) :: {EditableImage}
-	local Division_X, Division_Y = ScreenDivision.X, ScreenDivision.Y
-	local MeanPatchSize_X, MeanPatchSize_Y = MeanPatchSize.X, MeanPatchSize.Y
-	local Excess_X, Excess_Y = ExcessSize.X, ExcessSize.Y
+end
 
-	for Y = 1, Division_Y do
-		for X = 1, Division_X do
-			local Index = Y + Division_Y * (X - 1)
-			local Size_X, Size_Y = MeanPatchSize_X, MeanPatchSize_Y
-			if Y == Division_Y then Size_Y += Excess_Y end
-			if X == Division_X then Size_X += Excess_X end
-
-			local PatchSize = Vector2(Size_X, Size_Y)
-			local Patch = Asset:CreateEditableImage { Size = PatchSize }
-			Patches[Index] = Patch
-		end
+const function InitializeWorkers(): ()
+	const threads = #ACTORS
+	for order, actor in ACTORS do
+		Message.send(actor, "init", threads, order)
 	end
+end
 
-	task.defer(InitializeWorkers,
-		Workers, Patches, ShaderID, ShaderModule,
-		Configs, Resolution, Division_Y)
-	
-	Patches = table.freeze(Patches)
-
-	return table.freeze {
-		ID = ShaderID,
-		Configs = Configs,
-		Workers = Workers,
-		Industry = Industry,
-		Patches = Patches,
-		Resolution = Resolution
+const function RegisterShaderContext(canvas: EditableImage, needed_threads: number): (number)
+	const max_size = canvas.Size
+	const config: RenderConfiguration = {
+		ViewSize = max_size,
+		InterlaceStep = DEFAULT.InterlaceStep,
+		OriginOffset = DEFAULT.OriginOffset,
+		CountDirection = DEFAULT.CountDirection,
 	}
-end
 
-const function deferTopic(Action: string, Workers: Workers, ...: any): ()
-	task.defer(MessageEachWorker, Workers, Action, ...)
-end
+	const id = table.remove(CONTEXT_IDS_FREE) or #CONTEXT_CONFIG_REGISTRY + 1
+	CONTEXT_CONFIG_REGISTRY[id] = config
 
--- Halts a shader from running.
-const function STOP(Context: ShaderContext): ()
-	deferTopic('Stop', Context.Workers)
-end
+	const y_tiles = needed_threads
+	const max_height = max_size.Y
+	const y_tile_size = max_height // y_tiles
+	const y_tile_oversize = max_height - y_tile_size * (y_tiles - 1)
 
--- Runs a shader. (Not a resume function)
-const function START(Context: ShaderContext): ()
-	deferTopic('Start', Context.Workers)
-end
-
--- Pauses the shader.
-const function PAUSE(Context: ShaderContext): ()
-	deferTopic('Pause', Context.Workers)
-end
-
--- Resumes the shader.
-const function RESUME(Context: ShaderContext): ()
-	deferTopic('Resume', Context.Workers)
-end
-
--- Sets the configuration of the shader to something else.
-const function SET(Context: ShaderContext, GivenConfiguration: LooseEngineConfiguration): ()
-	local Workers = Context.Workers
-	local NewConfigs = ReconcileConfiguration(GivenConfiguration, Context.Configs)
-
-	deferTopic('Pause', Workers)
-	MessageEachWorker(Workers, 'Set', NewConfigs)
-	deferTopic('Resume', Workers)
-end
-
-const function CREATE_DISPLAY(Context: ShaderContext, IsBlurred: boolean?): (ImageButton)
-	local Configs = Context.Configs
-	local Resolution = Context.Resolution
-
-	local ScreenDivision = Configs.ScreenDivision
-	local Division_X, Division_Y = math.floor(ScreenDivision.X), math.floor(ScreenDivision.Y)
-	local WorkerAmount = Division_X * Division_Y
-
-	if WorkerAmount % 2 == 1 then
-		error 'The product of the components of screen division must be an even number for maximum performance.'
-	end
-	
-	-- Initialize the easel where our subcanvases will be placed
-	const Easel = New 'ImageButton' do
-		Easel.Name = Context.Industry.Name .. '/Easel'
-		Easel.Size = UDim2.fromScale(1, 1)
-		Easel.BackgroundTransparency = 1
-		Easel.ImageContent = Content.none
-
-		const Blur = not not IsBlurred
-
-		for Y = 0, Division_Y - 1 do
-			for X = 0, Division_X - 1 do
-				const Index = (Y + 1) + Division_Y * X
-				const Patch = Context.Patches[Index]
-
-				const SubeaselSize_X = Patch.Size.X / Resolution.X
-				const SubeaselSize_Y = Patch.Size.Y / Resolution.Y
-				const Subeasel = Instance.new('ImageLabel')
-				Subeasel.Name = '[' .. X .. ', ' .. Y .. ']'
-				Subeasel.Size = UDim2.fromScale(SubeaselSize_X, SubeaselSize_Y)
-				Subeasel.Position = UDim2.fromScale(SubeaselSize_X * X, SubeaselSize_Y * Y)
-				Subeasel.BackgroundTransparency = 1
-				Subeasel.BorderSizePixel = 0
-				Subeasel.ClipsDescendants = true
-				Subeasel.ImageContent = Content.fromObject(Patch)
-				Subeasel.Parent = Easel
-
-				Subeasel.ResampleMode = if Blur then Resampler.Default else Resampler.Pixelated
-			end
-		end
+	for y = 1, y_tiles do
+		const y_offset = y_tile_size * (y - 1)
+		const tile_height = if y == y_tiles then y_tile_oversize else y_tile_size
+		const actor = ACTORS[y]
+		Message.send(actor, "register", id, canvas, y_offset, tile_height)
 	end
 
-	return Easel
+	return id
 end
 
-const function TRACK_MOUSE_INPUTS(Context: ShaderContext, Easel: GuiButton): (() -> ())
-	const Configs = Context.Configs
-	const Resolution = Context.Resolution
-	const OriginOffset = Configs.OriginOffset
-	const CountDirection = Configs.CountDirection
+-- Retargets the host script which the actors are rooted on. Can fatally error.
+const function RBXSHADER_HOST(host: LocalScript, threads: number): ()
+	if not host:IsA "LocalScript" then error("Given `host` must be a LocalScript.", 2) end
+	if is_not_positive_integer(threads) then error("Given `threads` is expected to be a positive integer.", 2) end
+
+	AllocateActors(threads)
+	ConstructIndustry()
+	WakeUpWorkers()
+	InitializeWorkers()
+end
+
+-- Creates a new `ShaderContext` for the given program. Can fatally error.
+const function RBXSHADER_NEW(program: ModuleScript, max_size: Vector2): (ShaderContext)
+	if is_not_positive_integer(max_size.X) then error("Given `max_size.X` is expected to be a positive integer.", 2) end
+	if is_not_positive_integer(max_size.Y) then error("Given `max_size.Y` is expected to be a positive integer.", 2) end
+	AssertShaderModuleCorrectness(program)
+
+	const canvas = Asset:CreateEditableImage { Size = max_size }
+	const needed_threads = math.min(#ACTORS, max_size.Y)
+	const id = RegisterShaderContext(canvas, needed_threads)
+
+	const SharedMouse = SharedTable.new { x = 0, y = 0, z = 0, tracked = false } :: SharedMouse
+	Registry.setMouse(id, SharedMouse)
+
+	return table.freeze { ID = id, Canvas = canvas }
+end
+
+-- Destroys the `ShaderContext`, rendering it unusable.
+const function RBXSHADER_DESTROY(context: ShaderContext): ()
+	const id = context.ID
+	Message.sendBulk(ACTORS, "stop", id)
+	Registry.setMouse(id, nil)
+	Registry.setChannels(id, nil)
+
+	CONTEXT_CONFIG_REGISTRY[id] = nil
+	table.insert(CONTEXT_IDS_FREE, id)
+
+	context.Canvas:Destroy()
+
+	table.clear(context)
+end
+
+-- Stops the shader instance from running.
+const function RBXSHADER_STOP(context: ShaderContext): ()
+	Message.sendBulk(ACTORS, "stop", context.ID)
+end
+
+-- Starts running the instance of a shader.
+const function RBXSHADER_START(context: ShaderContext): ()
+	Message.sendBulk(ACTORS, "start", context.ID)
+end
+
+-- Pauses the instance of a shader.
+const function RBXSHADER_PAUSE(context: ShaderContext): ()
+	Message.sendBulk(ACTORS, "pause", context.ID)
+end
+
+-- Resumes the instance of a shader.
+const function RBXSHADER_RESUME(context: ShaderContext): ()
+	Message.sendBulk(ACTORS, "resume", context.ID)
+end
+
+-- Resizes the view resolution in which the shader is rendered in. Returns an error string if an input is semantically invalid.
+const function RBXSHADER_RESIZE(context: ShaderContext, view_width: number, view_height: number): (string?)
+	if is_not_positive_integer(view_width) then return ERROR.ViewWidthNotPositiveInteger end
+	if is_not_positive_integer(view_height) then return ERROR.ViewHeightNotPositiveInteger end
+	const max_size = context.Canvas.Size
+	if view_width > max_size.X then return ERROR.ViewWidthExceedsMaxWidth end
+	if view_height > max_size.Y then return ERROR.ViewHeightExceedsMaxHeight end
+	Message.sendBulk(ACTORS, "resize", context.ID, view_width, view_height)
+	return nil
+end
+
+-- Reconfigures the orientation of the canvas' coordinate mappings. Returns an error string if an input is semantically invalid.
+const function RBXSHADER_REORIENT(context: ShaderContext, offset_origin: Vector2, count_direction: Vector2): (string?)
+	if count_direction.X == 0 then return ERROR.XCountDirectionIsZero end
+	if count_direction.Y == 0 then return ERROR.YCountDirectionIsZero end
+	Message.sendBulk(ACTORS, "reorient", context.ID, offset_origin, count_direction)
+	return nil
+end
+
+-- Changes the size of the step by which the canvas interlacer operates on.  Returns an error string if an input is semantically invalid.
+const function RBXSHADER_REINTERLACE(context: ShaderContext, x_steps: number, y_steps: number): (string?)
+	if is_not_positive_integer(x_steps) then return ERROR.XStepsNotPositiveInteger end
+	if is_not_positive_integer(y_steps) then return ERROR.YStepsNotPositiveInteger end
+	Message.sendBulk(ACTORS, "interlace", context.ID, x_steps, y_steps)
+	return nil
+end
+
+-- Integrates mouse inputs onto the shader instance. Returns a destructor function or nil if the mouse has already been integrated before.
+const function RBXSHADER_INTEGRATE_MOUSE(context: ShaderContext, input_sink: GuiButton): (() -> ()?)
+	const config = CONTEXT_CONFIG_REGISTRY[context.ID]
+	const view_size = config.ViewSize
+	const origin_offset = config.OriginOffset
+	const count_direction = config.CountDirection
 
 	const Mouse = Client:GetMouse()
-	const SharedMouse = Registry.getMouse(Context.ID) :: SharedMouse
+	const SharedMouse = Registry.getMouse(context.ID) :: SharedMouse
 
-	if SharedMouse.Tracked then
-		error 'The mouse of the given shader context is already being tracked.'
-	end
-	
-	SharedMouse.Tracked = true
+	if SharedMouse.tracked then return nil end
+	SharedMouse.tracked = true
 
 	local MouseHasBeenClicked = false
 
 	const function MouseUpdater(): ()
-		const vs = workspace.CurrentCamera.ViewportSize --@ viewport pixel size
-		const eas = Easel.AbsoluteSize                  --@ easel absolute pixel size
+		const vs = workspace.CurrentCamera.ViewportSize --@ viewport size (in pixels)
+		const eas = input_sink.AbsoluteSize             --@ easel absolute pixel size
 		const e = vs - eas                              --@ excess viewport space
 
-		const mpx = Mouse.X + Easel.AbsolutePosition.X
+		const mpx = Mouse.X + input_sink.AbsolutePosition.X
 		const mpy = Mouse.Y + 48 + e.Y / 2
 		const mp = Vector2(mpx, mpy)
 
-		const rmp = mp - e                              --@ relative mouse position (to easel)
-		const prc = (rmp / eas * Resolution):Ceil()     --@ mouse position relative to canvas size
+		const rmp = mp - e                         --@ relative mouse position (to the input sink)
+		const prc = (rmp / eas * view_size):Ceil() --@ mouse position relative to canvas size
 
 		-- * account for the pixel mapping
-		const vo = OriginOffset * Resolution            --@ virtual origin
-		const vp = vo + CountDirection * prc            --@ (the fragCoord the mouse is at)
+		const vo = origin_offset * view_size       --@ virtual origin
+		const vp = vo + count_direction * prc      --@ (the `fragCoord` the mouse is at)
 		
 		SharedMouse.x = vp.X
 		SharedMouse.y = vp.Y
@@ -367,11 +293,11 @@ const function TRACK_MOUSE_INPUTS(Context: ShaderContext, Easel: GuiButton): (()
 		MouseHasBeenClicked = false
 	end
 
-	-- Only consider input when mouse is at the display (i.e. easel).
-	const MouseButton1DownConnection = Easel.MouseButton1Down:Connect(ConnectMoveConnection)
-	const MouseButton1UpConnection = Easel.MouseButton1Up:Connect(DisconnectMoveConnection)
-	const MouseLeaveConnection = Easel.MouseLeave:Connect(DisconnectMoveConnection)
-	const DestroyingConnection = Easel.Destroying:Connect(DisconnectMoveConnection)
+	-- Only consider input when the mouse is at the input sink.
+	const MouseButton1DownConnection = input_sink.MouseButton1Down:Connect(ConnectMoveConnection)
+	const MouseButton1UpConnection = input_sink.MouseButton1Up:Connect(DisconnectMoveConnection)
+	const MouseLeaveConnection = input_sink.MouseLeave:Connect(DisconnectMoveConnection)
+	const DestroyingConnection = input_sink.Destroying:Connect(DisconnectMoveConnection)
 
 	return function(): ()
 		MouseButton1DownConnection:Disconnect()
@@ -381,36 +307,23 @@ const function TRACK_MOUSE_INPUTS(Context: ShaderContext, Easel: GuiButton): (()
 	end
 end
 
--- Destroys the shader context and halts all dependent operations.
-const function DESTROY(Context: ShaderContext): ()
-	for _, Actor in Context.Workers do
-		Actor:SendMessage('Stop')
-	end
-
-	for _, Patch in Context.Patches do
-		Patch:Destroy()
-	end
-
-	const ShaderID = Context.ID
-	Registry.setMouse(ShaderID, nil)
-	Registry.setChannels(ShaderID, nil)
-
-	Context.Industry:Destroy()
-	table.clear(Context)
-end
-
 return {
-	VERSION = VERSION;
+	VERSION = vector.create(4, 0, 0),
+	DEFAULT = DEFAULT,
+	Error = ERROR,
 
-	new     = NEW;
-	destroy = DESTROY;
+	host = RBXSHADER_HOST,
 
-	stop    = STOP;
-	start   = START;
-	pause   = PAUSE;
-	resume  = RESUME;
-	set     = SET;
+	new = RBXSHADER_NEW,
+	destroy = RBXSHADER_DESTROY,
+	stop = RBXSHADER_STOP,
+	start = RBXSHADER_START,
+	pause = RBXSHADER_PAUSE,
+	resume = RBXSHADER_RESUME,
 
-	createDisplay = CREATE_DISPLAY;
-	trackMouseInputs = TRACK_MOUSE_INPUTS;
+	resize = RBXSHADER_RESIZE,
+	reorient = RBXSHADER_REORIENT,
+	reinterlace = RBXSHADER_REINTERLACE,
+
+	integrateMouse = RBXSHADER_INTEGRATE_MOUSE,
 }

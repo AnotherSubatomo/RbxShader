@@ -1,23 +1,16 @@
+-- Culler - While it doesn"t necessarily "cull", it optimizes `BillboardGui` and `SurfaceGui`s that have scripts
+-- connected to them by providing an interface that allows their scripts to stop whenever they are out of sight.
 
---[=[
-	Culler
-	While it doesn't necessarily "cull", it optimizes
-	Billboard and Surface GUIs that have scripts connected
-	to them by providing an interface that allows their
-	scripts to stop whenever they are out of sight.
-
-	SPDX-License-Identifier: MIT
-	Author: AnotherSubatomo (GitHub)
-]=]
+-- MIT Licensed | @AnotherSubatomo (GitHub)
 
 --!strict
 --!optimize 2
 --!native
 
 export type WorldspaceGui = SurfaceGui | BillboardGui
-export type GenericCallback = (any) -> (any)
+export type GenericCallback = () -> (...any)
 
-const Run = game:GetService 'RunService'
+const Run = game:GetService "RunService"
 assert(Run:IsClient(), "Culler: This can only be ran in the client!")
 
 const CullInfoComponent_UI = {}
@@ -62,24 +55,32 @@ end
 const function CullLoopDaemon(): ()
 	const Camera = workspace.CurrentCamera
 	if not Camera then return end
-	
+
 	for UID , UI in CullInfoComponent_UI do
 		local Adornee = (UI.Adornee :: any) :: BasePart?
 		const MaxDistance = UI.MaxDistance
 
-		if not Adornee and UI.Parent and UI.Parent:IsA('BasePart') then
+		if not Adornee and UI.Parent and UI.Parent:IsA "BasePart" then
 			Adornee = UI.Parent
 		end
 
 		if Adornee == nil then return end
-		
+
 		const _, IsOnScreen = Camera:WorldToViewportPoint(Adornee.Position)
 		const Distance = (Camera.CFrame.Position - Adornee.Position).Magnitude
 		ShouldRender(IsOnScreen and Distance < MaxDistance, UID)
 	end
 end
 
-Run.Heartbeat:Connect(CullLoopDaemon)
+
+const MUTEX_TAG = "MutexRoot"
+const MUTEX_ROOT = script:GetAttribute(MUTEX_TAG) :: string?
+
+if not MUTEX_ROOT then
+	const INIT_MUTEX_ROOT = tostring(debug.info(1, "sl"))
+	script:SetAttribute(MUTEX_TAG, INIT_MUTEX_ROOT)
+	Run:BindToSimulation(CullLoopDaemon, Enum.StepFrequency.Hz30)
+end
 
 return {
 	add = ADD,

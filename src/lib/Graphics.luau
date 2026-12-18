@@ -1,17 +1,8 @@
+-- Graphics - Minimal reimplementation of commonly used GLSL math functions in Luau.
 
---[=[
-	Graphics
-	Minimal reimplementation of commonly used GLSL math functions in Luau.
-	
-	TRICKS:
-	`clamp(n, min, max)` = `vector.min(max, vector.max(min, n))`
-
-	* GLSL matrices are column major, so:
-	`vec2(x, y) * mat2(a, b, c, d)` = ```
-		mat2_C1, mat2_C2 = vec2(a, c), vec2(b, d)
-		vec2 = mat2_C1*vec2.x + mat2_C2*vec2.y
-	```
-]=]
+-- * GLSL matrices are column major, so:
+--   This: `result = vec2(x, y) * mat2(a, b, c, d)`
+--   Translates to: `result = vec2(a, c) * x + vec2(b, d) * y`
 
 --!strict
 --!optimize 2
@@ -40,11 +31,11 @@ const function smoothstep(edge0: number, edge1: number, x: number): (number)
 end
 
 const function clamp_v3(v: vec3, min: number, max: number): (vec3)
-	return vector.min(VEC3_1 * max, vector.max(VEC3_1 * min, v))
+	return vector.clamp(v, VEC3_1 * min, VEC3_1 * max)
 end
 
 const function clamp_v2(v: vec2 , min: number , max: number): (vec2)
-	return vector.min(VEC2_1 * max, vector.max(VEC2_1 * min, v))
+	return vector.clamp(v, VEC2_1 * min, VEC2_1 * max)
 end
 
 const function sqrt_v(v: vector): (vector)
@@ -80,6 +71,14 @@ const function step_v2(edge: vec2, x: vec2): (vec2)
 		if x.y < edge.y then 0 else 1)
 end
 
+const function step_v3_bl(edge: vec3, x: vec3): (vec3)
+	return vector.min(vector.sign(x - edge) + VEC3_1, VEC3_1)
+end
+
+const function step_v2_bl(edge: vec2, x: vec2): (vec2)
+	return vector.min(vector.sign(x - edge) + VEC3_1, VEC2_1)
+end
+
 const function step(edge: number, x: number): (number)
 	return x < edge and 0 or 1
 end
@@ -113,25 +112,27 @@ const function pow_v2(v: vec2, vp: vec2): (vec2)
 end
 
 return {
-	vec2_mat2 = vec2_mat2;
+	vec2_mat2 = vec2_mat2,
 	
-	fract = fract;
-	smoothstep = smoothstep;
-	clamp_v3 = clamp_v3;
-	clamp_v2 = clamp_v2;
-	sqrt_v = sqrt_v;
-	sin_v3 = sin_v3;
-	sin_v2 = sin_v2;
-	cos_v3 = cos_v3;
-	cos_v2 = cos_v2;
-	step_v3 = step_v3;
-	step_v2 = step_v2;
-	step = step;
-	mod_v3 = mod_v3;
-	mod_v2 = mod_v2;
-	reflect = reflect;
-	exp_v3 = exp_v3;
-	exp_v2 = exp_v2;
-	pow_v3 = pow_v3;
-	pow_v2 = pow_v2;
+	fract = fract,
+	smoothstep = smoothstep,
+	clamp_v3 = clamp_v3,
+	clamp_v2 = clamp_v2,
+	sqrt_v = sqrt_v,
+	sin_v3 = sin_v3,
+	sin_v2 = sin_v2,
+	cos_v3 = cos_v3,
+	cos_v2 = cos_v2,
+	step_v3 = step_v3,
+	step_v2 = step_v2,
+	step_v3_bl = step_v3_bl,
+	step_v2_bl = step_v2_bl,
+	step = step,
+	mod_v3 = mod_v3,
+	mod_v2 = mod_v2,
+	reflect = reflect,
+	exp_v3 = exp_v3,
+	exp_v2 = exp_v2,
+	pow_v3 = pow_v3,
+	pow_v2 = pow_v2,
 }
